@@ -107,7 +107,7 @@ auth.handle_errors(aegis)
 
 @aegis.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    # Ошибки Pydantic могут содержать исходный пароль в поле input.
+   
     return JSONResponse(
         status_code=422,
         content={"detail": "Некорректные данные запроса"},
@@ -286,8 +286,7 @@ def open_direct_chat(peer_id: str, user=Depends(get_current_user)):
 
 
 
-# Заготовки учёта WebSocket-подключений; пока не подключены к handler.
-
+# вебсокет
 
 connections: dict[str, set[WebSocket]] = {}
 
@@ -307,7 +306,7 @@ def remove_connection(account_id, websocket):
         connections.pop(account_id, None)
 
 async def handler(websocket):
-    # До проверки JWT и участия в диалоге принимать переписку нельзя.
+    # до проверки JWT и участия в диалоге принимать переписку нельзя
     await websocket.close(
         code=1008,
         reason="Messaging is not available yet",

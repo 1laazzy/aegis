@@ -1,9 +1,10 @@
 import sqlite3
-from pathlib import Path
 
 
 
-DB_PATH = Path(__file__).resolve().parent / "client.db"
+# Учебное хранилище: переписка живёт только до закрытия соединения.
+# Постоянное хранение требует отдельного решения для шифрования и ключей.
+DB_PATH = ":memory:"
 
 
 def initialize_database(db):
@@ -11,7 +12,7 @@ def initialize_database(db):
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
             recipient TEXT NOT NULL,
-                body TEXT NOT NULL
+            body TEXT NOT NULL
         )
     """)
     db.commit()
@@ -19,10 +20,10 @@ def initialize_database(db):
 
 def save_message(db, recipient, text):
     recipient = recipient.strip()
-    text = text.strip()
-
-    if not recipient or not text:
+    if not recipient or not text.strip():
         raise ValueError("Получатель и сообщение не могут быть пустыми.")
+    if len(recipient) > 128 or len(text) > 4000:
+        raise ValueError("Получатель: до 128 символов; сообщение: до 4000.")
 
     with db:
         db.execute(
@@ -56,14 +57,9 @@ def main():
 
         try:
             save_message(db, recipient, text)
-            print("Сообщение сохранено.")
+            print("Сообщение сохранено в памяти до выхода из программы.")
         except ValueError as error:
             print(error)
-
-        print("\nИстория сообщений:")
-
-        for message_id, recipient, body in get_messages(db):
-            print(f"{message_id}. Для {recipient}: {body}")
 
     finally:
         db.close()

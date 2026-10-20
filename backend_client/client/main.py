@@ -1,9 +1,41 @@
 import asyncio
-from getpass import getpass
+import os
+import warnings
+from getpass import GetPassWarning, getpass
+from urllib.parse import urlsplit
 import aiohttp
 
 
-SERVER_URL = "http://127.0.0.1:8000"
+def validate_server_url(value):
+    url = urlsplit(value)
+    if (
+        not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.path not in ("", "/")
+    ):
+        raise ValueError("Укажите адрес сервера без логина, пути и параметров.")
+    if url.scheme != "https" and not (
+        url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")
+    ):
+        raise ValueError("Для удалённого сервера требуется HTTPS.")
+    # Проверяем также корректность порта.
+    _ = url.port
+    return value.rstrip("/")
+
+
+SERVER_URL = validate_server_url(
+    os.environ.get("AEGIS_SERVER_URL", "http://127.0.0.1:8000")
+)
+
+
+def read_password():
+    # Если терминал не умеет скрывать ввод, не показываем пароль открыто.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        return getpass("Пароль: ")
 
 
 async def register(session, username, password):
@@ -13,6 +45,7 @@ async def register(session, username, password):
             "username_reg": username,
             "password_reg": password,
         },
+        allow_redirects=False,
     ) as response:
         if response.status == 201:
             print("Аккаунт создан. Теперь можно войти.")
@@ -23,7 +56,6 @@ async def register(session, username, password):
             return False
 
         print("Ошибка регистрации. HTTP-код:", response.status)
-        print(await response.text())
         return False
 
 
@@ -34,6 +66,7 @@ async def login(session, username, password):
             "username": username,
             "password": password,
         },
+        allow_redirects=False,
     ) as response:
         if response.status == 401:
             print("Неверный логин или пароль.")
@@ -41,11 +74,10 @@ async def login(session, username, password):
 
         if response.status != 200:
             print("Ошибка входа. HTTP-код:", response.status)
-            print(await response.text())
             return None
 
         result = await response.json()
-        token = result.get("access_token")
+        token = result.get("access_token") if isinstance(result, dict) else None
 
         if not isinstance(token, str) or not token:
             print("Сервер не вернул корректный токен.")
@@ -61,26 +93,30 @@ async def check_access(session, token):
         headers={
             "Authorization": f"Bearer {token}",
         },
+        allow_redirects=False,
     ) as response:
         if response.status != 200:
             print("Доступ отклонён. HTTP-код:", response.status)
             return False
 
-        result = await response.json()
-        print("Ответ сервера:", result.get("message", "Доступ разрешён"))
+        print("Доступ разрешён.")
         return True
 
 
 async def main():
     timeout = aiohttp.ClientTimeout(total=10)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(
+        timeout=timeout,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        trust_env=False,
+    ) as session:
         while True:
             print("\n1 — регистрация")
             print("2 — вход")
             print("0 — выход")
 
-            action = input("Выбери действие: ").strip()
+            action = (await asyncio.to_thread(input, "Выбери действие: ")).strip()
 
             if action == "0":
                 print("До встречи!")
@@ -90,13 +126,15 @@ async def main():
                 print("Выбери 1, 2 или 0.")
                 continue
 
-            username = input("Логин: ").strip()
-            password = getpass("Пароль: ")
+            username = (await asyncio.to_thread(input, "Логин: ")).strip()
+            password = await asyncio.to_thread(read_password)
 
             if not username or not password:
                 print("Логин и пароль не могут быть пустыми.")
+                password = None
                 continue
 
+            token = None
             try:
                 if action == "1":
                     await register(session, username, password)
@@ -110,12 +148,21 @@ async def main():
             except asyncio.TimeoutError:
                 print("Сервер не ответил за 10 секунд.")
 
-            except aiohttp.ClientError as error:
-                print("Ошибка соединения:", error)
+            except aiohttp.ClientError:
+                print("Ошибка соединения с сервером.")
 
             except ValueError:
                 print("Сервер вернул некорректный JSON.")
+            finally:
+                # Убираем ссылки; гарантированного стирания строк из RAM в Python нет.
+                password = None
+                token = None
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, EOFError):
+        print("\nВыход.")
+    except GetPassWarning:
+        print("Терминал не поддерживает скрытый ввод. Используйте обычный терминал.")

@@ -27,14 +27,13 @@ Python, FastAPI, Pydantic 2, AuthX, Argon2 и SQLite. Для HTTP API испол
 
 ```text
 backend/
-  main.py          # Пока пустой файл
   server.py        # HTTP API, таблицы пользователей и диалогов, заготовки WebSocket
-  aegis.db         # SQLite; файл уже присутствует в репозитории
-backend_client/    # Пока пустая папка
-ignore-backup/     # Локальная папка, исключённая из Git
 .gitignore
 README.md
+requirements.txt   # Зависимости приложения
 ```
+
+База `backend/aegis.db`, виртуальные окружения, кэш Python и локальная папка `ignore-backup/` исключены из Git. База создаётся при запуске API; существующие локальные данные можно продолжать использовать. Исходников клиента в репозитории пока нет.
 
 ## Локальный запуск
 
@@ -44,10 +43,10 @@ README.md
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install fastapi uvicorn authx argon2-cffi python-multipart "pydantic>=2,<3" websockets
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Файла с закреплёнными версиями зависимостей в проекте пока нет.
+Зависимости перечислены в `requirements.txt`. Точные версии пока не закреплены.
 
 ### Запуск API
 

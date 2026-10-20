@@ -11,6 +11,11 @@ from pydantic import BaseModel
 from authx import AuthX, AuthXConfig
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
+from fastapi import WebSocket, WebSocketDisconnect
+import asyncio
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
 
 
 DB_PATH = Path(__file__).resolve().parent / "aegis.db"
@@ -29,7 +34,7 @@ class RegistrationRequest(BaseModel):
         pattern=r"^[A-Za-z0-9_]+$",
     )
     password_reg: str = Field(
-        min_length=12,
+        min_length=8,
         max_length=128,
     )
 
@@ -45,6 +50,7 @@ class RegistrationRequest(BaseModel):
 def get_db():
     db = sqlite3.connect(DB_PATH, timeout=2.0)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
     return db
 
 
@@ -60,13 +66,22 @@ async def lifespan(app: FastAPI):
                     password_hash TEXT NOT NULL,
                     is_active INTEGER NOT NULL DEFAULT 1
                         CHECK (is_active IN (0, 1))
+
                 )
             """)
-
             db.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS users_account_id_unique
-                ON users(account_id)
+                CREATE TABLE IF NOT EXISTS direct_chats (
+                    id INTEGER PRIMARY KEY,
+                    user_a TEXT NOT NULL REFERENCES users(account_id),
+                    user_b TEXT NOT NULL REFERENCES users(account_id),
+
+                    CHECK (user_a < user_b),
+                    UNIQUE (user_a, user_b)
+                )
             """)
+            
+
+            
 
     yield
 
@@ -109,6 +124,8 @@ def get_current_user(
         )
 
     return user
+
+
 
 
 @aegis.post("/registration", status_code=201)
@@ -189,3 +206,104 @@ def protected(user=Depends(get_current_user)):
         "message": "Доступ разрешён",
         "account_id": user["account_id"],
         "login": user["login"],}
+@aegis.post("/direct-chats/{peer_id}")
+def open_direct_chat(peer_id: str,
+    user=Depends(get_current_user)):
+    my_id = user["account_id"]
+    if my_id==peer_id:
+        raise HTTPException(status_code=400,
+            detail="Выбери  другого пользователя",
+            )
+    user_a,user_b=sorted((my_id, peer_id))
+    with closing(get_db()) as db:
+            with db:
+                peer = db.execute(
+                    """
+                    SELECT account_id
+                    FROM users
+                    WHERE account_id = ? AND is_active = 1
+                    """,
+                    (peer_id,),
+                ).fetchone()
+
+                if peer is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Пользователь не найден",
+                    )
+
+                db.execute(
+                    """
+                    INSERT INTO direct_chats (user_a, user_b)
+                    VALUES (?, ?)
+                    ON CONFLICT(user_a, user_b) DO NOTHING
+                    """,
+                    (user_a, user_b),
+                )
+
+                chat = db.execute(
+                    """
+                    SELECT id
+                    FROM direct_chats
+                    WHERE user_a = ? AND user_b = ?
+                    """,
+                    (user_a, user_b),
+                ).fetchone()
+
+    return {"chat_id": chat["id"]}
+
+
+
+#вебсокет
+
+
+connections: dict[str, set[WebSocket]] = {} #дичь, которая делает словарь подключений, у каждого человека может быть несколько подключений
+
+def add_connection(account_id, websocket):
+    connections.setdefault(account_id, set()).add(websocket) #добавление конекшнов
+def remove_connection(account_id, websocket):#удаление
+    sockets = connections.get(account_id)
+
+    if sockets is None:
+        return
+
+    sockets.discard(websocket)
+
+    if not sockets:
+        connections.pop(account_id, None)
+
+async def handler(websocket):
+    if 
+        print("Client connected")
+        clients.add(websocket)
+
+        try:
+            async for message in websocket:
+                print(f"Received: {message}")
+
+                for client in clients.copy():
+                    if client is not websocket:
+                        try:
+                            await client.send(f"User says: {message}")
+                        except ConnectionClosed:
+                            clients.discard(client)
+
+        except ConnectionClosed:
+            print("Connection interrupted")
+
+        finally:
+            clients.discard(websocket)
+            print("Client disconnected")
+
+
+async def main():
+    async with serve(handler, "127.0.0.1", 8765):
+        print("Server started: ws://127.0.0.1:8765")
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nServer stopped")

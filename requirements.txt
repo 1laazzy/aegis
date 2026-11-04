@@ -5,3 +5,4 @@ argon2-cffi
 python-multipart
 pydantic>=2,<3
 websockets
+aiohttp

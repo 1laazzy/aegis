@@ -84,9 +84,9 @@ async def lifespan(app: FastAPI):
                     UNIQUE (user_a, user_b)
                 )
             """)
-            
 
-            
+
+
 
     yield
 
@@ -112,7 +112,7 @@ auth.handle_errors(aegis)
 
 @aegis.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    # Ошибки Pydantic могут содержать исходный пароль в поле input.
+
     return JSONResponse(
         status_code=422,
         content={"detail": "Некорректные данные запроса"},

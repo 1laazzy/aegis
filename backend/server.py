@@ -5,16 +5,24 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, Form
+from pydantic import BaseModel
 from authx import AuthX, AuthXConfig
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 
 
 DB_PATH = Path(__file__).resolve().parent / "aegis.db"
+
 ph = PasswordHasher()
 
 # Используется для проверки, когда логин не найден.
 dummy_hash = ph.hash("unused-dummy-password")
+
+
+# Поля JSON-запроса для регистрации.
+class RegistrationRequest(BaseModel):
+    username_reg: str
+    password_reg: str
 
 
 def get_db():
@@ -32,6 +40,7 @@ async def lifespan(app: FastAPI):
                     password_hash TEXT NOT NULL
                 )
             """)
+
     yield
 
 
@@ -48,19 +57,17 @@ auth.handle_errors(aegis)
 
 
 @aegis.post("/registration", status_code=201)
-def registration(
-    username_reg: str = Form(),
-    password_reg: str = Form(),
-):
-    username = username_reg.strip()
+def registration(data: RegistrationRequest):
+    username = data.username_reg.strip()
+    password = data.password_reg
 
-    if not username or not password_reg:
+    if not username or not password:
         raise HTTPException(
             status_code=400,
             detail="Логин и пароль не могут быть пустыми",
         )
 
-    password_hash = ph.hash(password_reg)
+    password_hash = ph.hash(password)
 
     with closing(get_db()) as db:
         try:
@@ -90,7 +97,11 @@ def login(
 
     with closing(get_db()) as db:
         user = db.execute(
-            "SELECT login, password_hash FROM users WHERE login = ?",
+            """
+            SELECT login, password_hash
+            FROM users
+            WHERE login = ?
+            """,
             (username,),
         ).fetchone()
 
@@ -111,7 +122,11 @@ def login(
         )
 
     token = auth.create_access_token(uid=user[0])
-    return {"access_token": token, "token_type": "bearer"}
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+    }
 
 
 @aegis.get(

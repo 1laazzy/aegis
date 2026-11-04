@@ -1,8 +1,9 @@
 import asyncio
+import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
-from datetime import timedelta
+from datetime import timedelta, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,11 +11,15 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from authx import AuthX, AuthXConfig
 from authx.schema import TokenPayload
-from pydantic import BaseModel, Field, field_validator
-from fastapi import FastAPI, Depends, HTTPException, Form, Request, WebSocket
+from pydantic import BaseModel, Field, field_validator, ValidationError, ConfigDict
+from fastapi import FastAPI, Depends, HTTPException, Form, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from websockets.asyncio.server import serve
+from websockets.asyncio.server import serve, ServerConnection
+from websockets.exceptions import ConnectionClosed
+from authx.schema import RequestToken
+from authx.exceptions import AuthXException
+
 
 
 
@@ -286,43 +291,168 @@ def open_direct_chat(peer_id: str, user=Depends(get_current_user)):
 
 
 
-# Заготовки учёта WebSocket-подключений; пока не подключены к handler.
+# вебсокет
 
 
-connections: dict[str, set[WebSocket]] = {}
+
+# у аккаунта может быть несколько подключений
+connections: dict[str, set[ServerConnection]] = {}
 
 def add_connection(account_id, websocket):
+    # создаём набор если аккаунта ещё нет, потом добавляем соединение
     connections.setdefault(account_id, set()).add(websocket)
 
 
 def remove_connection(account_id, websocket):
+    # берём соединения нужного аккаунта
     sockets = connections.get(account_id)
 
+    # если аккаунта уже нет в словаре, удалять нечего
     if sockets is None:
         return
 
+    # discard не ругается если это соединение уже убрали
     sockets.discard(websocket)
 
+    # если подключений больше нет, убираем аккаунт из словаря
     if not sockets:
         connections.pop(account_id, None)
 
-async def handler(websocket):
-    # До проверки JWT и участия в диалоге принимать переписку нельзя.
-    await websocket.close(
-        code=1008,
-        reason="Messaging is not available yet",
+def verify_access_token(raw_token: str) -> TokenPayload:
+    # здесь только упаковываем токен, проверки пока нет
+    token = RequestToken(
+        token=raw_token,  # сам JWT который прислал клиент
+        location="headers",  # токен взяли из заголовка
+        type="access",  # refresh токен для переписки не подойдёт
     )
+    # проверяем подпись, срок и тип, возвращаем проверенный payload
+    return auth.verify_token(token)
+
+
+class IncomingMessage(BaseModel):
+    # запрещаем лишние поля и автоматическое преобразование типов
+    model_config = ConfigDict(extra="forbid", strict=True)
+    chat_id: int = Field(gt=0)  # номер уже созданного диалога
+    text: str = Field(min_length=1, max_length=4000)  # длина сообщения
+
+    @field_validator("text")  # применяем проверку к полю text
+    @classmethod  # Pydantic передаёт сюда класс
+    def reject_blank_text(cls, value):
+        if not value.strip():  # одни пробелы сообщением не считаем
+            raise ValueError("Сообщение не может быть пустым")
+        return value  # сохраняем исходный текст вместе с его пробелами
+
+
+async def send_to_connection(account_id, websocket, message):
+    try:
+        # медленный клиент не должен навсегда тормозить отправку
+        await asyncio.wait_for(websocket.send(message), timeout=5)
+    except (ConnectionClosed, TimeoutError):
+        remove_connection(account_id, websocket)  # сюда больше не отправляем
+        await websocket.close(code=1011, reason="Delivery connection closed")
+
+
+async def handler(websocket):
+    # если заголовка нет, берём пустую строку
+    authorization = websocket.request.headers.get("Authorization", "")
+    # отделяем Bearer от самого JWT
+    scheme, _, raw_token = authorization.partition(" ")
+
+    # без токена или с другой схемой авторизации не пускаем
+    if scheme.lower() != "bearer" or not raw_token:
+        await websocket.close(code=1008, reason="Authentication required")
+        return
+
+    try:
+        payload = verify_access_token(raw_token)  # проверяем JWT через AuthX
+        user = get_current_user(payload=payload)  # аккаунт существует и активен
+    except (AuthXException, HTTPException):
+        await websocket.close(code=1008, reason="Invalid authentication")
+        return
+
+    account_id = user["account_id"]  # отправителя берём из JWT, а не из сообщения
+    if not isinstance(payload.exp, datetime):  # токен должен иметь срок действия
+        await websocket.close(code=1008, reason="Token expiration required")
+        return
+    # считаем сколько секунд осталось до истечения токена
+    remaining = payload.exp.timestamp() - datetime.now(timezone.utc).timestamp()
+    add_connection(account_id, websocket)  # запоминаем подключение
+
+    try:
+        # по истечении JWT отключаем даже молчащего клиента
+        async with asyncio.timeout(max(0, remaining)):
+            async for raw_message in websocket:  # ждём сообщения пока клиент на связи
+                try:
+                    payload = verify_access_token(raw_token)  # повторно проверяем токен
+                    get_current_user(payload=payload)  # аккаунт могли заблокировать
+                except (AuthXException, HTTPException):
+                    await websocket.close(code=1008, reason="Invalid authentication")
+                    return
+
+                try:
+                    if not isinstance(raw_message, str):  # бинарные сообщения не принимаем
+                        raise ValueError("Text JSON required")
+                    message = IncomingMessage.model_validate_json(raw_message)  # JSON и проверка полей
+                except (ValidationError, ValueError):
+                    # подробности ошибки могут содержать текст сообщения, их не отправляем
+                    await websocket.send(json.dumps({"error": "invalid_message"}))
+                    continue  # пропускаем плохое сообщение, соединение оставляем
+
+                with closing(get_db()) as db:  # после запроса закрываем соединение с базой
+                    chat = db.execute(
+                        """
+                        SELECT user_a, user_b FROM direct_chats
+                        WHERE id = ? AND (user_a = ? OR user_b = ?)
+                        """,  # ищем только диалог где отправитель является участником
+                        (message.chat_id, account_id, account_id),  # значения отдельно от SQL
+                    ).fetchone()  # получим один диалог или None
+                    active_users = set()  # здесь будут активные участники
+                    if chat is not None:
+                        active_users = {row["account_id"] for row in db.execute(
+                            "SELECT account_id FROM users WHERE is_active = 1 AND account_id IN (?, ?)",
+                            (chat["user_a"], chat["user_b"]),
+                        )}
+
+                if chat is None or len(active_users) != 2:
+                    # чужой диалог и несуществующий не различаем в ответе
+                    await websocket.send(json.dumps({"error": "chat_unavailable"}))
+                    continue
+
+                outgoing = json.dumps({  # собираем сообщение для участников
+                    "chat_id": message.chat_id,
+                    "sender_id": account_id,  # подменить отправителя клиент не сможет
+                    "text": message.text,
+                }, ensure_ascii=False)  # русские буквы оставляем читаемыми
+                targets = [  # снимок подключений двух участников перед отправкой
+                    (member_id, socket)
+                    for member_id in (chat["user_a"], chat["user_b"])
+                    for socket in tuple(connections.get(member_id, ()))
+                ]
+                # отправляем всем их устройствам, включая устройство отправителя
+                await asyncio.gather(*(
+                    send_to_connection(member_id, socket, outgoing)
+                    for member_id, socket in targets
+                ))
+    except TimeoutError:  # время действия JWT закончилось
+        await websocket.close(code=1008, reason="Token expired")
+    except ConnectionClosed:  # клиент отключился, это обычная ситуация
+        pass
+    finally:  # убираем подключение и при отключении, и при ошибке
+        remove_connection(account_id, websocket)
+
 
 
 async def main():
-    async with serve(
+    # при прямом запуске сами создаём таблицы через lifespan приложения
+    async with lifespan(aegis), serve(
         handler, "127.0.0.1", 8765,
         max_size=16 * 1024,
         max_queue=16,
         compression=None,
     ):
-        print("WebSocket prototype: connections are rejected until authentication is implemented")
-        await asyncio.Future()
+        print("WebSocket: ws://127.0.0.1:8765 (authenticated direct messages)")
+        await asyncio.Future()  # держим сервер запущенным до остановки
+
 
 
 if __name__ == "__main__":

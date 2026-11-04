@@ -130,7 +130,7 @@ async def main():
                 except sqlite3.Error as error:
                     print("Не удалось прочитать историю:", error)
                 continue
-            
+
             username = input("Логин: ").strip()
             password = getpass("Пароль: ")
 

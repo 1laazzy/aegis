@@ -332,6 +332,10 @@ def verify_access_token(raw_token: str) -> TokenPayload:
 class IncomingMessage(BaseModel):
     # запрещаем лишние поля и автоматическое преобразование типов
     model_config = ConfigDict(extra="forbid", strict=True)
+    # Идентификатор задаёт клиент; он связывает отправку, ответ и пересылку.
+    client_message_id: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$",
+    )
     chat_id: int = Field(gt=0)  # номер уже созданного диалога
     text: str = Field(min_length=1, max_length=4000)  # длина сообщения
 
@@ -415,10 +419,22 @@ async def handler(websocket):
 
                 if chat is None or len(active_users) != 2:
                     # чужой диалог и несуществующий не различаем в ответе
-                    await websocket.send(json.dumps({"error": "chat_unavailable"}))
+                    await websocket.send(json.dumps({
+                        "error": "chat_unavailable",
+                        "client_message_id": message.client_message_id,
+                    }))
                     continue
 
+                # Принято сервером: это ещё не подтверждение доставки или сохранения.
+                await websocket.send(json.dumps({
+                    "type": "accepted",
+                    "client_message_id": message.client_message_id,
+                    "chat_id": message.chat_id,
+                }))
+
                 outgoing = json.dumps({  # собираем сообщение для участников
+                    "type": "message",
+                    "client_message_id": message.client_message_id,
                     "chat_id": message.chat_id,
                     "sender_id": account_id,  # подменить отправителя клиент не сможет
                     "text": message.text,
@@ -460,3 +476,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\nServer stopped")
+

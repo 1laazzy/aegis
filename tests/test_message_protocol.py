@@ -39,6 +39,9 @@ class MessageValidationTests(unittest.TestCase):
 
 class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.receipts_patch = patch.object(server, "delivery_receipts", server.DeliveryReceipts())
+        self.receipts_patch.start()
+        self.addCleanup(self.receipts_patch.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.db_patch = patch.object(server, "DB_PATH", Path(self.temp.name) / "test.db")
@@ -84,10 +87,13 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
         alice = await self.open_socket("alice")
         bob = await self.open_socket("bob")
         await alice.send(self.message())
-        self.assertEqual(await self.receive(alice), {
+        accepted = await self.receive(alice)
+        delivery_id = accepted.pop("delivery_id")
+        self.assertEqual(accepted, {
             "type": "accepted", "client_message_id": "msg-001", "chat_id": 1,
         })
         expected = {
+            "delivery_id": delivery_id,
             "type": "message", "client_message_id": "msg-001",
             "chat_id": 1, "sender_id": "alice", "text": "Привет",
         }
@@ -119,6 +125,102 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ConnectionClosed) as error:
                 await socket.recv()
             self.assertEqual(error.exception.rcvd.code, 1008)
+
+    async def exchange(self):
+        alice = await self.open_socket("alice")
+        bob = await self.open_socket("bob")
+        await alice.send(self.message())
+        accepted = await self.receive(alice)
+        await self.receive(alice)  # эхо сообщения отправителю
+        message = await self.receive(bob)
+        self.assertEqual(accepted["delivery_id"], message["delivery_id"])
+        return alice, bob, message
+
+    def ack(self, delivery_id, **extra):
+        return json.dumps({"type": "ack", "delivery_id": delivery_id, **extra})
+
+    async def test_recipient_ack_reaches_all_sender_devices(self):
+        alice, bob, message = await self.exchange()
+        second = await self.open_socket("alice")
+        await bob.send(self.ack(message["delivery_id"]))
+        status = await self.receive(alice)
+        self.assertEqual(status, {
+            "type": "delivered", "delivery_id": message["delivery_id"],
+            "chat_id": 1, "client_message_id": "msg-001",
+            "sender_id": "alice", "recipient_id": "bob",
+        })
+        self.assertEqual(await self.receive(second), status)
+        # Повторный ack допустим: клиенты применяют статус идемпотентно.
+        await bob.send(self.ack(message["delivery_id"]))
+        self.assertEqual(await self.receive(alice), status)
+        self.assertEqual(await self.receive(second), status)
+
+    async def test_sender_cannot_confirm_own_message(self):
+        alice, bob, message = await self.exchange()
+        await alice.send(self.ack(message["delivery_id"]))
+        self.assertEqual(await self.receive(alice), {"error": "ack_unavailable"})
+        await bob.send(self.ack(message["delivery_id"]))
+        self.assertEqual((await self.receive(alice))["type"], "delivered")
+
+    async def test_outsider_cannot_confirm_message(self):
+        alice, bob, message = await self.exchange()
+        eve = await self.open_socket("eve")
+        await eve.send(self.ack(message["delivery_id"]))
+        self.assertEqual(await self.receive(eve), {"error": "ack_unavailable"})
+        await bob.send(self.ack(message["delivery_id"]))
+        self.assertEqual((await self.receive(alice))["recipient_id"], "bob")
+
+    async def test_unknown_and_expired_receipts_are_rejected(self):
+        alice, bob, message = await self.exchange()
+        await bob.send(self.ack("00000000-0000-0000-0000-000000000000"))
+        self.assertEqual(await self.receive(bob), {"error": "ack_unavailable"})
+        with patch.object(server.delivery_receipts, "clock", return_value=float("inf")):
+            await bob.send(self.ack(message["delivery_id"]))
+            self.assertEqual(await self.receive(bob), {"error": "ack_unavailable"})
+
+    async def test_ack_cannot_override_sender(self):
+        alice, bob, message = await self.exchange()
+        await bob.send(self.ack(message["delivery_id"], sender_id="eve"))
+        self.assertEqual(await self.receive(bob), {"error": "invalid_message"})
+        await bob.send(self.ack(message["delivery_id"]))
+        self.assertEqual((await self.receive(alice))["sender_id"], "alice")
+
+    async def test_ack_checks_sender_is_still_active(self):
+        alice, bob, message = await self.exchange()
+        with closing(server.get_db()) as db, db:
+            db.execute("UPDATE users SET is_active = 0 WHERE account_id = 'alice'")
+        await bob.send(self.ack(message["delivery_id"]))
+        self.assertEqual(await self.receive(bob), {"error": "ack_unavailable"})
+
+    async def test_same_client_id_has_distinct_deliveries(self):
+        alice, bob, first = await self.exchange()
+        await bob.send(self.message())
+        accepted = await self.receive(bob)
+        await self.receive(bob)
+        second = await self.receive(alice)
+        self.assertNotEqual(first["delivery_id"], second["delivery_id"])
+        self.assertEqual(accepted["delivery_id"], second["delivery_id"])
+        await alice.send(self.ack(second["delivery_id"]))
+        status = await self.receive(bob)
+        self.assertEqual(status["sender_id"], "bob")
+        self.assertEqual(status["recipient_id"], "alice")
+
+
+class DeliveryReceiptTests(unittest.TestCase):
+    def test_expiration_and_capacity(self):
+        now = [0]
+        receipts = server.DeliveryReceipts(ttl=5, capacity=2, clock=lambda: now[0])
+        first = receipts.register(1, "alice", "bob", "one")
+        now[0] = 1
+        second = receipts.register(1, "alice", "bob", "two")
+        third = receipts.register(1, "alice", "bob", "three")
+        self.assertIsNone(receipts.find(first))
+        self.assertIsNotNone(receipts.find(second))
+        self.assertEqual(len(receipts.records), 2)
+        now[0] = 6
+        self.assertIsNone(receipts.find(second))
+        self.assertIsNone(receipts.find(third))
+        self.assertEqual(len(receipts.records), 0)
 
 
 if __name__ == "__main__":

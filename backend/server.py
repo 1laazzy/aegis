@@ -2,16 +2,20 @@ import asyncio
 import json
 import os
 import sqlite3
+from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
 from datetime import timedelta, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+from time import monotonic
+from typing import Literal
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from authx import AuthX, AuthXConfig
 from authx.schema import TokenPayload
-from pydantic import BaseModel, Field, field_validator, ValidationError, ConfigDict
+from pydantic import BaseModel, Field, field_validator, ValidationError, ConfigDict, TypeAdapter
 from fastapi import FastAPI, Depends, HTTPException, Form, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -332,6 +336,11 @@ def verify_access_token(raw_token: str) -> TokenPayload:
 class IncomingMessage(BaseModel):
     # запрещаем лишние поля и автоматическое преобразование типов
     model_config = ConfigDict(extra="forbid", strict=True)
+    type: Literal["message"] = "message"
+    # Идентификатор задаёт клиент; он связывает отправку, ответ и пересылку.
+    client_message_id: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$",
+    )
     chat_id: int = Field(gt=0)  # номер уже созданного диалога
     text: str = Field(min_length=1, max_length=4000)  # длина сообщения
 
@@ -341,6 +350,100 @@ class IncomingMessage(BaseModel):
         if not value.strip():  # одни пробелы сообщением не считаем
             raise ValueError("Сообщение не может быть пустым")
         return value  # сохраняем исходный текст вместе с его пробелами
+
+
+class IncomingAck(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    type: Literal["ack"]
+    delivery_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+
+
+incoming_frame = TypeAdapter(IncomingMessage | IncomingAck)
+
+
+@dataclass(frozen=True)
+class Delivery:
+    chat_id: int
+    sender_id: str
+    recipient_id: str
+    client_message_id: str
+    expires_at: float
+
+
+class DeliveryReceipts:
+    """Ограниченный реестр метаданных в RAM; текст сообщений сюда не попадает."""
+
+    def __init__(self, ttl=300, capacity=4096, clock=monotonic):
+        self.ttl, self.capacity, self.clock = ttl, capacity, clock
+        self.records: OrderedDict[str, Delivery] = OrderedDict()
+
+    def prune(self):
+        now = self.clock()
+        while self.records:
+            first = next(iter(self.records))
+            if self.records[first].expires_at > now:
+                break
+            self.records.popitem(last=False)
+
+    def register(self, chat_id, sender_id, recipient_id, client_message_id):
+        self.prune()
+        while len(self.records) >= self.capacity:
+            self.records.popitem(last=False)
+        delivery_id = str(uuid4())
+        self.records[delivery_id] = Delivery(
+            chat_id, sender_id, recipient_id, client_message_id,
+            self.clock() + self.ttl,
+        )
+        return delivery_id
+
+    def find(self, delivery_id):
+        self.prune()
+        return self.records.get(delivery_id)
+
+
+delivery_receipts = DeliveryReceipts()
+
+
+def get_active_chat(chat_id, account_id):
+    with closing(get_db()) as db:
+        return db.execute(
+            """
+            SELECT c.user_a, c.user_b FROM direct_chats AS c
+            JOIN users AS a ON a.account_id = c.user_a AND a.is_active = 1
+            JOIN users AS b ON b.account_id = c.user_b AND b.is_active = 1
+            WHERE c.id = ? AND (c.user_a = ? OR c.user_b = ?)
+            """,
+            (chat_id, account_id, account_id),
+        ).fetchone()
+
+
+async def handle_ack(account_id, websocket, ack):
+    delivery = delivery_receipts.find(ack.delivery_id)
+    chat = None if delivery is None else get_active_chat(delivery.chat_id, account_id)
+    # ID неизвестен, истёк или принадлежит другому получателю — один ответ.
+    if (
+        delivery is None
+        or delivery.recipient_id != account_id
+        or chat is None
+        or delivery.sender_id not in (chat["user_a"], chat["user_b"])
+    ):
+        await websocket.send(json.dumps({"error": "ack_unavailable"}))
+        return
+    outgoing = json.dumps({
+        "type": "delivered",
+        "delivery_id": ack.delivery_id,
+        "chat_id": delivery.chat_id,
+        "client_message_id": delivery.client_message_id,
+        "sender_id": delivery.sender_id,
+        "recipient_id": account_id,
+    })
+    # Все текущие устройства отправителя получают один и тот же статус.
+    await asyncio.gather(*(
+        send_to_connection(delivery.sender_id, socket, outgoing)
+        for socket in tuple(connections.get(delivery.sender_id, ()))
+    ))
 
 
 async def send_to_connection(account_id, websocket, message):
@@ -392,33 +495,41 @@ async def handler(websocket):
                 try:
                     if not isinstance(raw_message, str):  # бинарные сообщения не принимаем
                         raise ValueError("Text JSON required")
-                    message = IncomingMessage.model_validate_json(raw_message)  # JSON и проверка полей
+                    message = incoming_frame.validate_json(raw_message)
                 except (ValidationError, ValueError):
                     # подробности ошибки могут содержать текст сообщения, их не отправляем
                     await websocket.send(json.dumps({"error": "invalid_message"}))
                     continue  # пропускаем плохое сообщение, соединение оставляем
 
-                with closing(get_db()) as db:  # после запроса закрываем соединение с базой
-                    chat = db.execute(
-                        """
-                        SELECT user_a, user_b FROM direct_chats
-                        WHERE id = ? AND (user_a = ? OR user_b = ?)
-                        """,  # ищем только диалог где отправитель является участником
-                        (message.chat_id, account_id, account_id),  # значения отдельно от SQL
-                    ).fetchone()  # получим один диалог или None
-                    active_users = set()  # здесь будут активные участники
-                    if chat is not None:
-                        active_users = {row["account_id"] for row in db.execute(
-                            "SELECT account_id FROM users WHERE is_active = 1 AND account_id IN (?, ?)",
-                            (chat["user_a"], chat["user_b"]),
-                        )}
+                if isinstance(message, IncomingAck):
+                    await handle_ack(account_id, websocket, message)
+                    continue  # ack не должен попасть в рассылку текстовых сообщений
 
-                if chat is None or len(active_users) != 2:
+                chat = get_active_chat(message.chat_id, account_id)
+                if chat is None:
                     # чужой диалог и несуществующий не различаем в ответе
-                    await websocket.send(json.dumps({"error": "chat_unavailable"}))
+                    await websocket.send(json.dumps({
+                        "error": "chat_unavailable",
+                        "client_message_id": message.client_message_id,
+                    }))
                     continue
 
+                recipient_id = chat["user_b"] if account_id == chat["user_a"] else chat["user_a"]
+                delivery_id = delivery_receipts.register(
+                    message.chat_id, account_id, recipient_id, message.client_message_id,
+                )
+                # Принято сервером: это ещё не подтверждение доставки или сохранения.
+                await websocket.send(json.dumps({
+                    "type": "accepted",
+                    "delivery_id": delivery_id,
+                    "client_message_id": message.client_message_id,
+                    "chat_id": message.chat_id,
+                }))
+
                 outgoing = json.dumps({  # собираем сообщение для участников
+                    "type": "message",
+                    "delivery_id": delivery_id,
+                    "client_message_id": message.client_message_id,
                     "chat_id": message.chat_id,
                     "sender_id": account_id,  # подменить отправителя клиент не сможет
                     "text": message.text,
@@ -460,3 +571,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\nServer stopped")
+

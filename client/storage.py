@@ -6,12 +6,29 @@ from pathlib import Path
 DB_PATH = Path(__file__).resolve().parent / "client.db"
 
 
+def search_messages(db, recipient, query):
+    query = query.strip()
+
+    if not query:
+        raise ValueError("Поисковый запрос не может быть пустым.")
+
+    messages = get_messages_for_recipient(db, recipient)
+    normalized_query = query.casefold()
+
+    return [
+        message
+        for message in messages
+        if normalized_query in message[2].casefold()
+    ]
+
+
 def initialize_database(db):
     db.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
             recipient TEXT NOT NULL,
-                body TEXT NOT NULL
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     """)
     db.commit()
@@ -48,7 +65,7 @@ def get_messages(db):
 def get_messages_for_recipient(db, recipient):
     cursor = db.execute(
         """
-        SELECT id, recipient, body
+        SELECT id, recipient, body, created_at
         FROM messages
         WHERE recipient = ?
         ORDER BY id
@@ -81,6 +98,17 @@ def main():
 
     finally:
         db.close()
+
+
+def get_recipients(db):
+    rows = db.execute("""
+        SELECT DISTINCT recipient
+        FROM messages
+        ORDER BY recipient
+    """).fetchall()
+
+    return [row[0] for row in rows]
+
 
 
 if __name__ == "__main__":

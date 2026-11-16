@@ -2,83 +2,18 @@ import asyncio
 from getpass import getpass
 import aiohttp
 import sqlite3
-
+from api import register, login, check_access
 from storage import (
     DB_PATH,
     initialize_database,
     get_messages_for_recipient,
+    get_recipients,
+    save_message,
+    search_messages,
 )
 
 
-SERVER_URL = "http://127.0.0.1:8000"
-
-
-async def register(session, username, password):
-    async with session.post(
-        f"{SERVER_URL}/registration",
-        json={
-            "username_reg": username,
-            "password_reg": password,
-        },
-    ) as response:
-        if response.status == 201:
-            print("Аккаунт создан. Теперь можно войти.")
-            return True
-
-        if response.status == 409:
-            print("Этот логин уже занят.")
-            return False
-
-        print("Ошибка регистрации. HTTP-код:", response.status)
-        print(await response.text())
-        return False
-
-
-async def login(session, username, password):
-    async with session.post(
-        f"{SERVER_URL}/login",
-        data={
-            "username": username,
-            "password": password,
-        },
-    ) as response:
-        if response.status == 401:
-            print("Неверный логин или пароль.")
-            return None
-
-        if response.status != 200:
-            print("Ошибка входа. HTTP-код:", response.status)
-            print(await response.text())
-            return None
-
-        result = await response.json()
-        token = result.get("access_token")
-
-        if not isinstance(token, str) or not token:
-            print("Сервер не вернул корректный токен.")
-            return None
-
-        print("Вход выполнен!")
-        return token
-
-
-async def check_access(session, token):
-    async with session.get(
-        f"{SERVER_URL}/protected",
-        headers={
-            "Authorization": f"Bearer {token}",
-        },
-    ) as response:
-        if response.status != 200:
-            print("Доступ отклонён. HTTP-код:", response.status)
-            return False
-
-        result = await response.json()
-        print("Ответ сервера:", result.get("message", "Доступ разрешён"))
-        return True
-
-
-def show_local_history():
+def open_chat_by_name():
     recipient = input("Получатель: ").strip()
 
     if not recipient:
@@ -89,20 +24,114 @@ def show_local_history():
 
     try:
         initialize_database(db)
-
-        messages = get_messages_for_recipient(db, recipient)
-
-        if not messages:
-            print("Сообщений для этого получателя нет.")
-            return
-
-        print(f"\nИстория для {recipient}:")
-
-        for message_id, recipient, body in messages:
-            print(f"{message_id}. {body}")
-
+        open_local_chat(db, recipient)
     finally:
         db.close()
+
+
+def open_local_chat(db, recipient):
+    print(f"\n=== Диалог с {recipient} ===")
+    print("Сообщения сохраняются локально.")
+    print("Для возврата в меню введи /back.")
+    print("Для поиска введи /search слово.")
+
+    messages = get_messages_for_recipient(db, recipient)
+
+    if not messages:
+        print("История пока пуста.")
+    else:
+        for message_id, _, body, created_at in messages:
+            print(f"{message_id}. [{created_at} UTC] Вы: {body}")
+
+    while True:
+        text = input("\nВы: ").strip()
+
+        if text == "/back":
+            return
+
+        if text == "/search" or text.startswith("/search "):
+            query = text[len("/search"):].strip()
+
+            if not query:
+                print("Укажи текст для поиска: /search привет")
+                continue
+
+            try:
+                results = search_messages(db, recipient, query)
+            except sqlite3.Error as error:
+                print("Не удалось выполнить поиск:", error)
+                continue
+
+            if not results:
+                print("Ничего не найдено.")
+            else:
+                print(f"\nНайдено сообщений: {len(results)}")
+
+                for message_id, _, body, created_at in results:
+                    print(
+                        f"{message_id}. [{created_at} UTC] Вы: {body}"
+                    )
+
+            continue
+
+        if not text:
+            print("Сообщение не может быть пустым.")
+            continue
+
+        try:
+            save_message(db, recipient, text)
+        except ValueError as error:
+            print("Не удалось сохранить сообщение:", error)
+        except sqlite3.Error as error:
+            print("Ошибка базы данных:", error)
+        else:
+            print("Сохранено локально.")
+
+
+def show_recipients():
+    while True:
+        db = sqlite3.connect(DB_PATH)
+
+        try:
+            initialize_database(db)
+            recipients = get_recipients(db)
+
+            print("\n=== Диалоги ===")
+
+            if not recipients:
+                print("Диалогов пока нет.")
+            else:
+                for number, recipient in enumerate(recipients, start=1):
+                    print(f"{number}. {recipient}")
+
+            print("\n/new — начать новый диалог")
+            print("Enter — вернуться в главное меню")
+
+            choice = input("Номер диалога или команда: ").strip()
+
+            if not choice:
+                return
+
+            if choice == "/new":
+                open_chat_by_name()
+                continue
+
+            try:
+                number = int(choice)
+            except ValueError:
+                print("Введи номер диалога или /new.")
+                continue
+
+            if not 1 <= number <= len(recipients):
+                print("Диалога с таким номером нет.")
+                continue
+
+            recipient = recipients[number - 1]
+            open_local_chat(db, recipient)
+
+        finally:
+            db.close()
+
 
 async def main():
     timeout = aiohttp.ClientTimeout(total=10)
@@ -111,7 +140,7 @@ async def main():
         while True:
             print("\n1 — регистрация")
             print("2 — вход")
-            print("3 - локальная история")
+            print("3 — диалоги")
             print("0 — выход")
 
             action = input("Выбери действие: ").strip()
@@ -124,11 +153,12 @@ async def main():
                 print("Выбери 1, 2, 3 или 0.")
                 continue
 
+
             if action == "3":
                 try:
-                    show_local_history()
+                    show_recipients()
                 except sqlite3.Error as error:
-                    print("Не удалось прочитать историю:", error)
+                    print("Не удалось открыть диалоги:", error)
                 continue
 
             username = input("Логин: ").strip()
@@ -152,7 +182,7 @@ async def main():
                 print("Сервер не ответил за 10 секунд.")
 
             except aiohttp.ClientError as error:
-                print("Ошибка соединения:", error)
+                print("Ошибка соединения:", error)      
 
             except ValueError:
                 print("Сервер вернул некорректный JSON.")

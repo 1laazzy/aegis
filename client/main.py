@@ -10,6 +10,7 @@ from storage import (
     get_recipients,
     save_message,
     search_messages,
+    get_dialogs,
 )
 
 
@@ -94,15 +95,26 @@ def show_recipients():
 
         try:
             initialize_database(db)
-            recipients = get_recipients(db)
+            dialogs = get_dialogs(db)
+            recipients = [recipient for recipient, _, _ in dialogs]
 
             print("\n=== Диалоги ===")
 
             if not recipients:
                 print("Диалогов пока нет.")
             else:
-                for number, recipient in enumerate(recipients, start=1):
-                    print(f"{number}. {recipient}")
+                for number, (recipient, body, created_at) in enumerate(
+                    dialogs, start=1
+                ):
+                    preview = " ".join(body.split())
+
+                    if len(preview) > 50:
+                        preview = preview[:47] + "..."
+
+                    print(
+                        f"{number}. {recipient} | "
+                        f"[{created_at} UTC] {preview}"
+                    )
 
             print("\n/new — начать новый диалог")
             print("Enter — вернуться в главное меню")
@@ -134,14 +146,23 @@ def show_recipients():
 
 
 async def main():
+    current_username = None
+    access_token = None
+
     timeout = aiohttp.ClientTimeout(total=10)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
-            print("\n1 — регистрация")
+            if current_username is None:
+                print("\nАккаунт: вход не выполнен")
+            else:
+                print(f"\nАккаунт: {current_username}")
+
+            print("1 — регистрация")
             print("2 — вход")
             print("3 — диалоги")
-            print("0 — выход")
+            print("4 — выйти из аккаунта")
+            print("0 — закрыть программу")
 
             action = input("Выбери действие: ").strip()
 
@@ -149,16 +170,28 @@ async def main():
                 print("До встречи!")
                 return
 
-            if action not in ("1", "2", "3"):
-                print("Выбери 1, 2, 3 или 0.")
+            if action not in ("1", "2", "3", "4"):
+                print("Выбери 1, 2, 3, 4 или 0.")
                 continue
-
 
             if action == "3":
                 try:
                     show_recipients()
                 except sqlite3.Error as error:
                     print("Не удалось открыть диалоги:", error)
+                continue
+
+            if action == "4":
+                if current_username is None:
+                    print("Вход ещё не выполнен.")
+                else:
+                    current_username = None
+                    access_token = None
+                    print("Ты вышел из аккаунта.")
+                continue
+
+            if action == "2" and current_username is not None:
+                print("Сначала выйди из текущего аккаунта через пункт 4.")
                 continue
 
             username = input("Логин: ").strip()
@@ -173,16 +206,31 @@ async def main():
                     await register(session, username, password)
 
                 elif action == "2":
-                    token = await login(session, username, password)
+                    candidate_token = await login(
+                        session, username, password
+                    )
 
-                    if token is not None:
-                        await check_access(session, token)
+                    if candidate_token is None:
+                        continue
+
+                    allowed = await check_access(
+                        session, candidate_token
+                    )
+
+                    if not allowed:
+                        print("Не удалось подтвердить доступ.")
+                        continue
+
+                    current_username = username
+                    access_token = candidate_token
+
+                    print(f"Текущий аккаунт: {current_username}")
 
             except asyncio.TimeoutError:
                 print("Сервер не ответил за 10 секунд.")
 
             except aiohttp.ClientError as error:
-                print("Ошибка соединения:", error)      
+                print("Ошибка соединения:", error)
 
             except ValueError:
                 print("Сервер вернул некорректный JSON.")

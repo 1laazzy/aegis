@@ -6,6 +6,21 @@ from pathlib import Path
 DB_PATH = Path(__file__).resolve().parent / "client.db"
 
 
+def get_dialogs(db):
+    cursor = db.execute("""
+        SELECT recipient, body, created_at
+        FROM messages
+        WHERE id IN (
+            SELECT MAX(id)
+            FROM messages
+            GROUP BY recipient
+        )
+        ORDER BY id DESC
+    """)
+
+    return cursor.fetchall()
+
+
 def search_messages(db, recipient, query):
     query = query.strip()
 

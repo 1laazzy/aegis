@@ -2,7 +2,8 @@ import asyncio
 from getpass import getpass
 import aiohttp
 import sqlite3
-from api import register, login, check_access
+from api import register, login, check_access, create_direct_chat
+
 from storage import (
     DB_PATH,
     initialize_database,
@@ -148,6 +149,7 @@ def show_recipients():
 async def main():
     current_username = None
     access_token = None
+    current_account_id = None
 
     timeout = aiohttp.ClientTimeout(total=10)
 
@@ -162,6 +164,7 @@ async def main():
             print("2 — вход")
             print("3 — диалоги")
             print("4 — выйти из аккаунта")
+            print("5 — открыть серверный диалог")
             print("0 — закрыть программу")
 
             action = input("Выбери действие: ").strip()
@@ -170,8 +173,8 @@ async def main():
                 print("До встречи!")
                 return
 
-            if action not in ("1", "2", "3", "4"):
-                print("Выбери 1, 2, 3, 4 или 0.")
+            if action not in ("1", "2", "3", "4", "5"):
+                print("Выбери 1, 2, 3, 4, 5 или 0.")
                 continue
 
             if action == "3":
@@ -187,11 +190,48 @@ async def main():
                 else:
                     current_username = None
                     access_token = None
+                    current_account_id = None
                     print("Ты вышел из аккаунта.")
                 continue
 
             if action == "2" and current_username is not None:
                 print("Сначала выйди из текущего аккаунта через пункт 4.")
+                continue
+
+            if action == "5":
+                if access_token is None:
+                    print("Сначала войди в аккаунт.")
+                    continue
+
+                peer_id = input("ID аккаунта собеседника: ").strip()
+
+                if not peer_id:
+                    print("Введи ID собеседника.")
+                    continue
+
+                if peer_id == current_account_id:
+                    print("Выбери другого пользователя.")
+                    continue
+
+                try:
+                    chat_id = await create_direct_chat(
+                        session,
+                        access_token,
+                        peer_id,
+                    )
+
+                    if chat_id is not None:
+                        print(f"Серверный диалог открыт. chat_id: {chat_id}")
+
+                except asyncio.TimeoutError:
+                    print("Сервер не ответил за 10 секунд.")
+
+                except aiohttp.ClientError:
+                    print("Не удалось выполнить запрос к серверу.")
+
+                except ValueError:
+                    print("Сервер вернул некорректный JSON.")
+
                 continue
 
             username = input("Логин: ").strip()
@@ -213,18 +253,20 @@ async def main():
                     if candidate_token is None:
                         continue
 
-                    allowed = await check_access(
+                    user_info = await check_access(
                         session, candidate_token
                     )
 
-                    if not allowed:
+                    if user_info is None:
                         print("Не удалось подтвердить доступ.")
                         continue
 
-                    current_username = username
+                    current_username = user_info["login"]
+                    current_account_id = user_info["account_id"]
                     access_token = candidate_token
 
                     print(f"Текущий аккаунт: {current_username}")
+                    print(f"ID аккаунта: {current_account_id}")
 
             except asyncio.TimeoutError:
                 print("Сервер не ответил за 10 секунд.")

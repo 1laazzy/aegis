@@ -1,6 +1,38 @@
 SERVER_URL = "http://127.0.0.1:8000"
 
 
+async def create_direct_chat(session, token, peer_id):
+    async with session.post(
+        f"{SERVER_URL}/direct-chats/{peer_id}",
+        headers={"Authorization": f"Bearer {token}"},
+        allow_redirects=False,
+    ) as response:
+        if response.status == 401:
+            print("Авторизация истекла. Войди заново.")
+            return None
+
+        if response.status == 404:
+            print("Пользователь не найден.")
+            return None
+
+        if response.status == 400:
+            print("Нельзя создать диалог с самим собой.")
+            return None
+
+        if response.status != 200:
+            print("Не удалось открыть диалог. HTTP-код:", response.status)
+            return None
+
+        result = await response.json()
+        chat_id = result.get("chat_id")
+
+        if type(chat_id) is not int or chat_id <= 0:
+            print("Сервер вернул некорректный ID диалога.")
+            return None
+
+        return chat_id
+
+
 async def register(session, username, password):
     async with session.post(
         f"{SERVER_URL}/registration",
@@ -62,5 +94,15 @@ async def check_access(session, token):
             return False
 
         result = await response.json()
-        print("Ответ сервера:", result.get("message", "Доступ разрешён"))
-        return True
+        account_id = result.get("account_id")
+        login = result.get("login")
+
+        if not isinstance(account_id, str) or not account_id:
+            print("Сервер не вернул ID аккаунта.")
+            return None
+
+        if not isinstance(login, str) or not login:
+            print("Сервер не вернул логин аккаунта.")
+            return None
+
+        return {"account_id": account_id, "login": login}

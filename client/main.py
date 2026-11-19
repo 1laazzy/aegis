@@ -3,7 +3,7 @@ from getpass import getpass
 import aiohttp
 import sqlite3
 from api import register, login, check_access, create_direct_chat
-
+from network_chat import open_network_chat
 from storage import (
     DB_PATH,
     initialize_database,
@@ -223,8 +223,18 @@ async def main():
                     if chat_id is not None:
                         print(f"Серверный диалог открыт. chat_id: {chat_id}")
 
+                        await open_network_chat(
+                            session,
+                            access_token,
+                            current_account_id,
+                            chat_id,
+                        )
+
                 except asyncio.TimeoutError:
                     print("Сервер не ответил за 10 секунд.")
+
+                except (EOFError, KeyboardInterrupt):
+                    print("\nВыход из переписки.")
 
                 except aiohttp.ClientError:
                     print("Не удалось выполнить запрос к серверу.")

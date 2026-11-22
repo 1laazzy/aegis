@@ -12,6 +12,12 @@ from storage import (
     save_message,
     search_messages,
     get_dialogs,
+    initialize_network_database,
+    save_network_dialog,
+    get_network_dialogs,
+    rename_network_dialog,
+    set_dialog_pinned,
+    get_pinned_dialog_ids,
 )
 
 
@@ -146,6 +152,16 @@ def show_recipients():
             db.close()
 
 
+def run_network_storage(operation, *args):
+    db = sqlite3.connect(DB_PATH)
+
+    try:
+        initialize_network_database(db)
+        return operation(db, *args)
+    finally:
+        db.close()
+
+
 async def main():
     current_username = None
     access_token = None
@@ -178,10 +194,137 @@ async def main():
                 continue
 
             if action == "3":
+                if access_token is None or current_account_id is None:
+                    print("Сначала войди в аккаунт.")
+                    continue
+
                 try:
-                    show_recipients()
-                except sqlite3.Error as error:
-                    print("Не удалось открыть диалоги:", error)
+                    dialogs = await asyncio.to_thread(
+                        run_network_storage,
+                        get_network_dialogs,
+                        current_account_id,
+                    )
+                    pinned_ids = await asyncio.to_thread(
+                        run_network_storage, get_pinned_dialog_ids,
+                        current_account_id,
+                    )
+                except sqlite3.Error:
+                    print("Не удалось загрузить диалоги.")
+                    continue
+
+                if not dialogs:
+                    print(
+                        "Сохранённых серверных диалогов пока нет. "
+                        "Открой диалог через пункт 5."
+                    )
+                    continue
+
+                print("\n=== Серверные диалоги ===")
+
+                for number, (saved_chat_id, peer_id, peer_name) in enumerate(
+                    dialogs,
+                    start=1,
+                ):
+                    print(
+                        f"{number}. {peer_name or peer_id} (ID: {peer_id}) "
+                        f"| диалог {saved_chat_id}"
+                        f"{' [закреплён]' if saved_chat_id in pinned_ids else ''}"
+                    )
+
+                choice = input(
+                    "Номер, /pin номер, /unpin номер, /rename номер или Enter: "
+                ).strip()
+
+                if not choice:
+                    continue
+
+                command = choice.split(maxsplit=1)
+                if command[0] in ("/pin", "/unpin"):
+                    try:
+                        if len(command) != 2:
+                            raise ValueError
+                        index = int(command[1]) - 1
+                        if not 0 <= index < len(dialogs):
+                            raise ValueError
+                    except ValueError:
+                        print("Укажи номер из списка: /pin 1 или /unpin 1.")
+                        continue
+
+                    try:
+                        await asyncio.to_thread(
+                            run_network_storage, set_dialog_pinned,
+                            current_account_id, dialogs[index][0],
+                            command[0] == "/pin",
+                        )
+                    except (sqlite3.Error, ValueError):
+                        print("Не удалось изменить закрепление.")
+                    else:
+                        print("Диалог закреплён." if command[0] == "/pin" else "Диалог откреплён.")
+                        print("Открой пункт 3 снова для обновления списка.")
+                    continue
+
+                try:
+                    renaming = choice.startswith("/rename ")
+                    index = int(choice[len("/rename "):] if renaming else choice) - 1
+                except ValueError:
+                    print("Введи номер диалога.")
+                    continue
+
+                if not 0 <= index < len(dialogs):
+                    print("Такого номера нет.")
+                    continue
+
+                saved_chat_id, peer_id, peer_name = dialogs[index]
+
+                if renaming:
+                    new_name = input("Новое имя собеседника (Enter — отмена): ").strip()
+                    if new_name:
+                        try:
+                            await asyncio.to_thread(
+                                run_network_storage, rename_network_dialog,
+                                current_account_id, saved_chat_id, new_name,
+                            )
+                            print("Имя собеседника изменено.")
+                        except ValueError as error:
+                            print(error)
+                        except sqlite3.Error:
+                            print("Не удалось сохранить имя.")
+                    continue
+
+                try:
+                    actual_chat_id = await create_direct_chat(
+                        session,
+                        access_token,
+                        peer_id,
+                    )
+
+                    if actual_chat_id is None:
+                        continue
+
+                    if actual_chat_id != saved_chat_id:
+                        print(
+                            "Сервер вернул другой ID диалога. "
+                            "Открытие остановлено, чтобы не смешать историю."
+                        )
+                        continue
+
+                    await open_network_chat(
+                        session,
+                        access_token,
+                        current_account_id,
+                        saved_chat_id,
+                        peer_name or peer_id,
+                    )
+
+                except asyncio.TimeoutError:
+                    print("Сервер не ответил вовремя.")
+                except aiohttp.ClientError:
+                    print("Не удалось подключиться к серверу.")
+                except ValueError:
+                    print("Сервер вернул некорректные данные.")
+                except (EOFError, KeyboardInterrupt):
+                    print("\nВыход из переписки.")
+
                 continue
 
             if action == "4":
@@ -221,14 +364,57 @@ async def main():
                     )
 
                     if chat_id is not None:
-                        print(f"Серверный диалог открыт. chat_id: {chat_id}")
+                        try:
+                            await asyncio.to_thread(
+                                run_network_storage,
+                                save_network_dialog,
+                                current_account_id,
+                                chat_id,
+                                peer_id,
+                            )
+                        except (sqlite3.Error, ValueError):
+                            print(
+                                "Не удалось сохранить связь диалога "
+                                "с собеседником."
+                            )
+                            continue
+
+                        dialogs = await asyncio.to_thread(
+                            run_network_storage, get_network_dialogs, current_account_id,
+                        )
+                        peer_name = next(name for cid, _, name in dialogs if cid == chat_id)
+                        if not peer_name:
+                            while True:
+                                peer_name = input("Имя собеседника (Enter — оставить ID): ").strip()
+                                if not peer_name:
+                                    break
+                                try:
+                                    await asyncio.to_thread(
+                                        run_network_storage, rename_network_dialog,
+                                        current_account_id, chat_id, peer_name,
+                                    )
+                                    break
+                                except ValueError as error:
+                                    print(error)
+                                except sqlite3.Error:
+                                    print("Не удалось сохранить имя.")
+                                    peer_name = ""
+                                    break
+
+                        print(
+                            f"Серверный диалог открыт. chat_id: {chat_id}"
+                        )
 
                         await open_network_chat(
                             session,
                             access_token,
                             current_account_id,
                             chat_id,
+                            peer_name or peer_id,
                         )
+
+                except sqlite3.Error:
+                    print("Не удалось загрузить данные диалога.")
 
                 except asyncio.TimeoutError:
                     print("Сервер не ответил за 10 секунд.")

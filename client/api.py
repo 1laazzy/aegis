@@ -91,7 +91,7 @@ async def check_access(session, token):
     ) as response:
         if response.status != 200:
             print("Доступ отклонён. HTTP-код:", response.status)
-            return False
+            return None
 
         result = await response.json()
         account_id = result.get("account_id")

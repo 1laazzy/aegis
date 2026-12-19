@@ -19,3 +19,14 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local databases and build output
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+/GUI-release-privacy/
+/build/
+/dist/
+/.build-tools/
+/Aegis-Full-Project-Windows.zip

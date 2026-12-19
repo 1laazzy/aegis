@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import secrets
@@ -18,10 +19,14 @@ os.environ.setdefault("JWT_SECRET_KEY", secrets.token_urlsafe(48))
 from backend import server
 
 
+WIRE = "AEGIS1." + base64.b64encode(bytes(1181)).decode()
+OTHER_WIRE = "AEGIS1." + base64.b64encode(bytes([1]) * 1181).decode()
+
+
 class MessageValidationTests(unittest.TestCase):
     def test_valid_identifier_is_preserved(self):
         message = server.IncomingMessage.model_validate_json(json.dumps({
-            "client_message_id": "msg_01-abc", "chat_id": 1, "text": "Привет",
+            "client_message_id": "msg_01-abc", "chat_id": 1, "text": WIRE,
         }))
         self.assertEqual(message.client_message_id, "msg_01-abc")
 
@@ -29,7 +34,7 @@ class MessageValidationTests(unittest.TestCase):
         for value in ("", "a" * 65, "with space", "строка", 123, None):
             with self.subTest(value=value), self.assertRaises(ValidationError):
                 server.IncomingMessage.model_validate_json(json.dumps({
-                    "client_message_id": value, "chat_id": 1, "text": "Привет",
+                    "client_message_id": value, "chat_id": 1, "text": WIRE,
                 }))
 
     def test_missing_identifier_is_rejected(self):
@@ -39,9 +44,6 @@ class MessageValidationTests(unittest.TestCase):
 
 class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.receipts_patch = patch.object(server, "delivery_receipts", server.DeliveryReceipts())
-        self.receipts_patch.start()
-        self.addCleanup(self.receipts_patch.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.db_patch = patch.object(server, "DB_PATH", Path(self.temp.name) / "test.db")
@@ -79,7 +81,7 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
 
     def message(self, **overrides):
         return json.dumps({
-            "client_message_id": "msg-001", "chat_id": 1, "text": "Привет",
+            "client_message_id": "msg-001", "chat_id": 1, "text": WIRE,
             **overrides,
         }, ensure_ascii=False)
 
@@ -95,7 +97,7 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
         expected = {
             "delivery_id": delivery_id,
             "type": "message", "client_message_id": "msg-001",
-            "chat_id": 1, "sender_id": "alice", "text": "Привет",
+            "chat_id": 1, "sender_id": "alice", "text": WIRE,
         }
         self.assertEqual(await self.receive(bob), expected)
         self.assertEqual(await self.receive(alice), expected)
@@ -170,13 +172,70 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
         await bob.send(self.ack(message["delivery_id"]))
         self.assertEqual((await self.receive(alice))["recipient_id"], "bob")
 
-    async def test_unknown_and_expired_receipts_are_rejected(self):
+    async def test_unknown_receipts_are_rejected(self):
         alice, bob, message = await self.exchange()
         await bob.send(self.ack("00000000-0000-0000-0000-000000000000"))
         self.assertEqual(await self.receive(bob), {"error": "ack_unavailable"})
-        with patch.object(server.delivery_receipts, "clock", return_value=float("inf")):
-            await bob.send(self.ack(message["delivery_id"]))
-            self.assertEqual(await self.receive(bob), {"error": "ack_unavailable"})
+
+    async def test_offline_delivery_survives_server_restart_and_clears_payload_on_ack(self):
+        alice = await self.open_socket("alice")
+        await alice.send(self.message())
+        accepted = await self.receive(alice)
+        await self.receive(alice)
+        await self.stop_listener()
+        async with server.lifespan(server.aegis), serve(server.handler, "127.0.0.1", 0) as listener:
+            self.url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+            bob = await self.open_socket("bob")
+            first = await self.receive(bob)
+            self.assertEqual(first["delivery_id"], accepted["delivery_id"])
+            await bob.close()
+            bob = await self.open_socket("bob")
+            self.assertEqual(await self.receive(bob), first)
+            await bob.send(self.ack(first["delivery_id"]))
+            for _ in range(50):
+                with closing(server.get_db()) as db:
+                    row = db.execute("SELECT wire FROM message_queue").fetchone()
+                if row["wire"] is None:
+                    break
+                await asyncio.sleep(.01)
+            self.assertIsNone(row["wire"])
+            alice = await self.open_socket("alice")
+            self.assertEqual((await self.receive(alice))["type"], "delivered")
+            await bob.close()
+            bob = await self.open_socket("bob")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(bob.recv(), timeout=.1)
+
+    async def test_retry_reuses_delivery_id_and_rejects_changed_payload(self):
+        alice = await self.open_socket("alice")
+        await alice.send(self.message())
+        accepted = await self.receive(alice)
+        await self.receive(alice)
+        await alice.send(self.message())
+        self.assertEqual(await self.receive(alice), accepted)
+        await self.receive(alice)
+        await alice.send(self.message(text=OTHER_WIRE))
+        self.assertEqual((await self.receive(alice))["error"], "message_id_conflict")
+        with closing(server.get_db()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM message_queue").fetchone()[0], 1)
+
+    async def test_plaintext_is_rejected_without_persisting_it(self):
+        alice = await self.open_socket("alice")
+        await alice.send(self.message(text="hello"))
+        self.assertEqual((await self.receive(alice))["error"], "invalid_message")
+        with closing(server.get_db()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM message_queue").fetchone()[0], 0)
+
+    async def test_full_queue_preserves_previously_accepted_messages(self):
+        alice = await self.open_socket("alice")
+        with patch.object(server, "QUEUE_LIMIT", 1):
+            await alice.send(self.message())
+            accepted = await self.receive(alice)
+            await self.receive(alice)
+            await alice.send(self.message(client_message_id="msg-002"))
+            self.assertEqual((await self.receive(alice))["error"], "queue_full")
+        bob = await self.open_socket("bob")
+        self.assertEqual((await self.receive(bob))["delivery_id"], accepted["delivery_id"])
 
     async def test_ack_cannot_override_sender(self):
         alice, bob, message = await self.exchange()
@@ -204,23 +263,6 @@ class MessageTransportTests(unittest.IsolatedAsyncioTestCase):
         status = await self.receive(bob)
         self.assertEqual(status["sender_id"], "bob")
         self.assertEqual(status["recipient_id"], "alice")
-
-
-class DeliveryReceiptTests(unittest.TestCase):
-    def test_expiration_and_capacity(self):
-        now = [0]
-        receipts = server.DeliveryReceipts(ttl=5, capacity=2, clock=lambda: now[0])
-        first = receipts.register(1, "alice", "bob", "one")
-        now[0] = 1
-        second = receipts.register(1, "alice", "bob", "two")
-        third = receipts.register(1, "alice", "bob", "three")
-        self.assertIsNone(receipts.find(first))
-        self.assertIsNotNone(receipts.find(second))
-        self.assertEqual(len(receipts.records), 2)
-        now[0] = 6
-        self.assertIsNone(receipts.find(second))
-        self.assertIsNone(receipts.find(third))
-        self.assertEqual(len(receipts.records), 0)
 
 
 if __name__ == "__main__":
